@@ -18,9 +18,16 @@
  * Size is held as the height of the comment field rather than of the popup, so
  * that Zotero's own layout inside the popup is left exactly as it is: the field
  * is the only part that should absorb the extra room anyway.
+ *
+ * Where it was put last is remembered and given to the next popup. The chrome
+ * side owns the pref, as it owns every other one: this window is handed the
+ * stored geometry on injection and tells it back through an event, once a
+ * gesture ends rather than on every pointer move.
  */
 const ATTR = "data-latex-suite-big";
 const BUSY = "data-latex-suite-busy";
+// A popup the reader put back to its own size: not to be enlarged again under them.
+const RESTORED = "data-latex-suite-restored";
 const DX = "--latex-suite-dx";
 const DY = "--latex-suite-dy";
 const W = "--latex-suite-w";
@@ -28,6 +35,7 @@ const H = "--latex-suite-h";
 const BUTTON_CLASS = "latex-suite-enlarge";
 const GRIP_CLASS = "latex-suite-resize";
 const STYLE_ID = "latex-suite-popup-enlarge";
+const GEOMETRY_EVENT = "latex-suite:popup-geometry";
 const HEADER_END = ".annotation-popup .preview header .end";
 const DRAG_HANDLE = `.annotation-popup[${ATTR}] .preview header`;
 // Never move the popup so far out that there is nothing left to grab.
@@ -88,6 +96,20 @@ function update(button: HTMLElement, big: boolean) {
 	button.setAttribute("aria-pressed", String(big));
 }
 
+type Geometry = { dx: number; dy: number; w: number; h: number };
+
+function readGeometry(json: unknown): Geometry | null {
+	if (typeof json !== "string" || !json) return null;
+	try {
+		const parsed = JSON.parse(json);
+		const ok = (v: unknown) => typeof v === "number" && isFinite(v);
+		if (!parsed || !ok(parsed.dx) || !ok(parsed.dy) || !ok(parsed.w) || !ok(parsed.h)) return null;
+		return { dx: parsed.dx, dy: parsed.dy, w: parsed.w, h: parsed.h };
+	} catch {
+		return null; // a pref edited by hand, say; the defaults are no worse
+	}
+}
+
 function prop(el: HTMLElement, name: string): number {
 	return parseFloat(el.style.getPropertyValue(name)) || 0;
 }
@@ -97,7 +119,16 @@ function reset(popup: HTMLElement) {
 	[DX, DY, W, H].forEach((name) => popup.style.removeProperty(name));
 }
 
-function addButton(doc: Document, end: Element) {
+/** Put a popup where the last one was left. */
+function place(popup: HTMLElement, geometry: Geometry | null) {
+	if (!geometry) return;
+	popup.style.setProperty(DX, `${geometry.dx}px`);
+	popup.style.setProperty(DY, `${geometry.dy}px`);
+	popup.style.setProperty(W, `${geometry.w}px`);
+	popup.style.setProperty(H, `${geometry.h}px`);
+}
+
+function addButton(doc: Document, end: Element, enlarge: (popup: HTMLElement, big: boolean) => void) {
 	if (end.querySelector(`.${BUTTON_CLASS}`)) return;
 	const popup = end.closest(".annotation-popup") as HTMLElement | null;
 	if (!popup) return;
@@ -110,10 +141,8 @@ function addButton(doc: Document, end: Element) {
 	button.addEventListener("mousedown", (event) => event.preventDefault());
 	button.addEventListener("click", (event) => {
 		event.stopPropagation();
-		const big = !popup.hasAttribute(ATTR);
-		popup.toggleAttribute(ATTR, big);
-		if (!big) reset(popup);
-		update(button, big);
+		enlarge(popup, !popup.hasAttribute(ATTR));
+		update(button, popup.hasAttribute(ATTR));
 	});
 	// Last, so it sits in the corner, past Zotero's own "…" menu.
 	end.appendChild(button);
@@ -123,13 +152,38 @@ function addGrip(doc: Document, popup: Element) {
 	if (popup.querySelector(`:scope > .${GRIP_CLASS}`)) return;
 	const grip = doc.createElement("div");
 	grip.className = GRIP_CLASS;
-	grip.addEventListener("mousedown", (event) => event.preventDefault());
+	grip.addEventListener("pointerdown", (event) => event.preventDefault());
 	popup.appendChild(grip);
 }
 
-/** Returns a teardown that removes everything added and puts every popup back. */
-export function installPopupEnlarge(win: any): () => void {
+/**
+ * `alwaysBig` is read on every popup rather than once, so the setting takes
+ * effect without a reinstall. Returns a teardown that removes everything added
+ * and puts every popup back.
+ */
+export function installPopupEnlarge(win: any, alwaysBig: () => boolean = () => false): () => void {
 	const doc: Document = win.document;
+	let geometry = readGeometry(win.__latexSuitePopupGeometry);
+
+	/** Enlarge or restore, placing the popup where the last one was left. */
+	const enlarge = (popup: HTMLElement, big: boolean) => {
+		popup.toggleAttribute(ATTR, big);
+		popup.toggleAttribute(RESTORED, !big);
+		if (big) place(popup, geometry);
+		else reset(popup);
+	};
+
+	const remember = (popup: HTMLElement) => {
+		geometry = {
+			dx: prop(popup, DX),
+			dy: prop(popup, DY),
+			w: popup.style.getPropertyValue(W) ? prop(popup, W) : Math.round(popup.getBoundingClientRect().width) || FALLBACK_WIDTH,
+			h: popup.style.getPropertyValue(H) ? prop(popup, H)
+				: Math.round(popup.querySelector(".comment .content")?.getBoundingClientRect().height ?? 0) || FALLBACK_HEIGHT,
+		};
+		place(popup, geometry); // a dragged popup has no size of its own yet
+		doc.dispatchEvent(new win.CustomEvent(GEOMETRY_EVENT, { detail: JSON.stringify(geometry) }));
+	};
 
 	if (!doc.getElementById(STYLE_ID)) {
 		const style = doc.createElement("style");
@@ -139,28 +193,47 @@ export function installPopupEnlarge(win: any): () => void {
 	}
 
 	const scan = () => {
-		doc.querySelectorAll(HEADER_END).forEach((end) => addButton(doc, end));
-		doc.querySelectorAll(".annotation-popup").forEach((popup) => addGrip(doc, popup));
+		doc.querySelectorAll(HEADER_END).forEach((end) => addButton(doc, end, enlarge));
+		doc.querySelectorAll(".annotation-popup").forEach((popup) => {
+			addGrip(doc, popup);
+			// Opened enlarged, unless this one has been put back by hand.
+			if (alwaysBig() && !popup.hasAttribute(ATTR) && !popup.hasAttribute(RESTORED)) {
+				enlarge(popup as HTMLElement, true);
+				const button = popup.querySelector(`.${BUTTON_CLASS}`) as HTMLElement | null;
+				if (button) update(button, true);
+			}
+		});
 	};
 	scan();
 
 	/* Moving and resizing. One listener on the document, rather than one per
 	 * header: the header is thrown away and rebuilt on every render, a handler
-	 * bound to it would not be. */
+	 * bound to it would not be.
+	 *
+	 * Pointer events, not mouse events. Zotero's focus manager takes every
+	 * pointerdown on the window that is not a text field or one of its own
+	 * widgets and calls preventDefault() on it, to keep focus where it is; Gecko
+	 * answers that by never dispatching the compatibility mousedown, mousemove
+	 * and mouseup. (`click` survives, which is why the button above works.)
+	 * Capturing the pointer also keeps the moves coming once the pointer is over
+	 * the view's own iframe, whose events never reach this document. */
 	type Gesture = {
 		popup: HTMLElement;
+		pointer: number;
 		resize: boolean;
+		moved: boolean;
 		x: number; y: number;
 		dx: number; dy: number;
 		w: number; h: number;
 	};
 	let gesture: Gesture | null = null;
 
-	const onMove = (event: MouseEvent) => {
-		if (!gesture) return;
+	const onMove = (event: PointerEvent) => {
+		if (!gesture || event.pointerId !== gesture.pointer) return;
 		const { popup } = gesture;
 		if (!popup.isConnected || !popup.hasAttribute(ATTR)) return stop();
 		event.preventDefault();
+		gesture.moved = true;
 		const mx = event.clientX - gesture.x;
 		const my = event.clientY - gesture.y;
 
@@ -194,14 +267,18 @@ export function installPopupEnlarge(win: any): () => void {
 
 	function stop() {
 		if (!gesture) return;
-		gesture.popup.removeAttribute(BUSY);
+		const { popup, pointer, moved } = gesture;
+		if (moved && popup.isConnected && popup.hasAttribute(ATTR)) remember(popup);
+		popup.removeAttribute(BUSY);
 		gesture = null;
-		doc.removeEventListener("mousemove", onMove, true);
-		doc.removeEventListener("mouseup", stop, true);
+		try { popup.releasePointerCapture?.(pointer); } catch { /* already gone */ }
+		doc.removeEventListener("pointermove", onMove, true);
+		doc.removeEventListener("pointerup", stop, true);
+		doc.removeEventListener("pointercancel", stop, true);
 	}
 
-	const onDown = (event: MouseEvent) => {
-		if (event.button !== 0 || gesture) return;
+	const onDown = (event: PointerEvent) => {
+		if (event.button !== 0 || event.isPrimary === false || gesture) return;
 		const target = event.target as Element | null;
 		if (!target?.closest) return;
 
@@ -216,7 +293,9 @@ export function installPopupEnlarge(win: any): () => void {
 		const content = popup.querySelector(".comment .content");
 		gesture = {
 			popup,
+			pointer: event.pointerId,
 			resize: Boolean(grip),
+			moved: false,
 			x: event.clientX,
 			y: event.clientY,
 			dx: prop(popup, DX),
@@ -225,10 +304,12 @@ export function installPopupEnlarge(win: any): () => void {
 			h: content?.getBoundingClientRect().height || FALLBACK_HEIGHT,
 		};
 		popup.setAttribute(BUSY, "");
-		doc.addEventListener("mousemove", onMove, true);
-		doc.addEventListener("mouseup", stop, true);
+		try { popup.setPointerCapture?.(event.pointerId); } catch { /* no capture, moves still arrive over the popup */ }
+		doc.addEventListener("pointermove", onMove, true);
+		doc.addEventListener("pointerup", stop, true);
+		doc.addEventListener("pointercancel", stop, true);
 	};
-	doc.addEventListener("mousedown", onDown, true);
+	doc.addEventListener("pointerdown", onDown, true);
 
 	// The popup is created, and its header recreated, whenever an annotation is
 	// opened. Almost every mutation in the reader is something else, so only
@@ -241,11 +322,12 @@ export function installPopupEnlarge(win: any): () => void {
 
 	return () => {
 		stop();
-		doc.removeEventListener("mousedown", onDown, true);
+		doc.removeEventListener("pointerdown", onDown, true);
 		observer.disconnect();
 		doc.querySelectorAll(`.${BUTTON_CLASS}, .${GRIP_CLASS}`).forEach((el) => el.remove());
-		doc.querySelectorAll(`[${ATTR}]`).forEach((p) => {
+		doc.querySelectorAll(`[${ATTR}], [${RESTORED}]`).forEach((p) => {
 			p.removeAttribute(ATTR);
+			p.removeAttribute(RESTORED);
 			reset(p as HTMLElement);
 		});
 		doc.getElementById(STYLE_ID)?.remove();

@@ -16,6 +16,11 @@
  */
 
 const PREF = "extensions.zotero.latexSuite.settings";
+/* Where the enlarged annotation popup was last moved and sized to. Its own pref
+ * rather than a settings field: the reader writes it as it is dragged, and it
+ * has no business in the settings pane. */
+const GEOMETRY_PREF = "extensions.zotero.latexSuite.popupGeometry";
+const GEOMETRY_EVENT = "latex-suite:popup-geometry";
 
 /* Scalar defaults, mirrored from src/settings/settings.ts, which is the source
  * of truth — the content script merges the stored overrides over its own copy.
@@ -92,6 +97,9 @@ const FIELDS = [
 	{ group: "Annotations", key: "annotationSnippetsEnabled", type: "bool", default: true,
 		label: "Snippets in annotation comments",
 		hint: "Comments are plain text, so equations there are written as $\u2026$, the way they are in Markdown." },
+	{ group: "Annotations", key: "annotationPopupAlwaysBig", type: "bool", default: false,
+		label: "Open annotation popups enlarged",
+		hint: "Open every annotation popup at the enlarged size, where it was last moved to. The button in its header still puts one back." },
 	{ group: "Annotations", key: "annotationMathEnabled", type: "bool", default: true,
 		label: "Render math in annotations",
 		hint: "Shows $\u2026$ as an equation when the comment is not being edited." },
@@ -300,12 +308,28 @@ function runScript(doc, source) {
 	script.remove();
 }
 
+/* The reader tells us where it left the enlarged annotation popup. It fires
+ * once a drag or resize ends, not on every pointer move, so this writes about
+ * as often as a person lets go of the mouse. */
+function onGeometryEvent(event) {
+	const detail = event && event.detail;
+	if (typeof detail !== "string" || detail.length > 200) return;
+	Zotero.Prefs.set(GEOMETRY_PREF, detail, true);
+}
+
+const geometryDocs = new WeakSet();
+
 function inject(win, { withKatex } = {}) {
 	const doc = win.document;
 	if (!doc || !doc.documentElement) return;
 
 	const content = win.wrappedJSObject;
 	content.__latexSuiteSettings = settingsJSON();
+	content.__latexSuitePopupGeometry = Zotero.Prefs.get(GEOMETRY_PREF, true) || "";
+	if (!geometryDocs.has(doc)) {
+		doc.addEventListener(GEOMETRY_EVENT, onGeometryEvent);
+		geometryDocs.add(doc);
+	}
 
 	if (content.__latexSuiteInstalled) {
 		if (content.__latexSuiteReload) content.__latexSuiteReload(settingsJSON());
@@ -604,6 +628,9 @@ function shutdown() {
 		eachTarget((win) => {
 			const content = win.wrappedJSObject;
 			if (content.__latexSuiteUninstall) content.__latexSuiteUninstall();
+			if (win.document && geometryDocs.delete(win.document)) {
+				win.document.removeEventListener(GEOMETRY_EVENT, onGeometryEvent);
+			}
 		});
 	});
 

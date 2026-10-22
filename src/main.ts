@@ -305,7 +305,7 @@ function install() {
 
 	// The caret in each comment, so a stolen keystroke can be put back.
 	const stopTracking = isReaderWindow(window) ? trackCommentSelection(window) : null;
-	const stopPopupEnlarge = isReaderWindow(window) ? installPopupEnlarge(window) : null;
+	const stopPopupEnlarge = isReaderWindow(window) ? installPopupEnlarge(window, () => !!settings?.annotationPopupAlwaysBig) : null;
 	const stopTextPopupHiding = isReaderWindow(window) ? installTextPopupHiding(window) : null;
 
 	// Called from bootstrap.js when the plugin is disabled or updated.

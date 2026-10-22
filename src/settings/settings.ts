@@ -59,6 +59,7 @@ export interface RawSettings {
 
 	annotationSnippetsEnabled: boolean;
 	annotationMathEnabled: boolean;
+	annotationPopupAlwaysBig: boolean;
 }
 
 export type Settings = Omit<
@@ -121,6 +122,7 @@ export const DEFAULT_SETTINGS: RawSettings = {
 
 	annotationSnippetsEnabled: true,
 	annotationMathEnabled: true,
+	annotationPopupAlwaysBig: false,
 };
 
 function strToArray(str: string) {

@@ -198,6 +198,8 @@ export async function run() {
 			<div class="comment"><div class="content" contenteditable="true"></div></div></div></div>`;
 		const dom = new JSDOM(`<body><div id="reader-ui"></div>${popupHTML}</body>`);
 		const doc = dom.window.document;
+		const saved = [];
+		doc.addEventListener("latex-suite:popup-geometry", (event) => saved.push(event.detail));
 		const stop = ls.installPopupEnlarge(dom.window);
 
 		const popup = doc.querySelector(".annotation-popup");
@@ -214,32 +216,38 @@ export async function run() {
 		assert.strictEqual(popup.hasAttribute("data-latex-suite-big"), false, "click again restores");
 
 		// Enlarged, the header moves the popup and the corner grip sizes it.
-		const mouse = (el, type, x, y) => el.dispatchEvent(new dom.window.MouseEvent(type, {
-			bubbles: true, button: 0, clientX: x, clientY: y,
-		}));
+		// Pointer events, not mouse events: Zotero's focus manager calls
+		// preventDefault() on every pointerdown outside a text field, and Gecko
+		// then never dispatches the compatibility mousedown/mousemove/mouseup.
+		const pointer = (el, type, x, y) => {
+			const event = new dom.window.MouseEvent(type, { bubbles: true, button: 0, clientX: x, clientY: y });
+			Object.defineProperty(event, "pointerId", { value: 1 });
+			Object.defineProperty(event, "isPrimary", { value: true });
+			el.dispatchEvent(event);
+		};
 		const css = (name) => popup.style.getPropertyValue(name);
 		const header = popup.querySelector("header");
 		const grip = popup.querySelector(":scope > .latex-suite-resize");
 		assert.ok(grip, "an enlarged popup gets a resize grip");
 
 		button.click();
-		mouse(header, "mousedown", 100, 100);
-		mouse(doc, "mousemove", 130, 140);
-		mouse(doc, "mouseup", 130, 140);
+		pointer(header, "pointerdown", 100, 100);
+		pointer(doc, "pointermove", 130, 140);
+		pointer(doc, "pointerup", 130, 140);
 		assert.strictEqual(css("--latex-suite-dx"), "30px", "dragging the header moves the popup");
 		assert.strictEqual(css("--latex-suite-dy"), "40px");
 		assert.strictEqual(popup.hasAttribute("data-latex-suite-busy"), false, "the gesture ends with the button");
 
 		// Dragging the header's buttons would be dragging the popup by its controls.
-		mouse(popup.querySelector(".more"), "mousedown", 100, 100);
-		mouse(doc, "mousemove", 200, 200);
-		mouse(doc, "mouseup", 200, 200);
+		pointer(popup.querySelector(".more"), "pointerdown", 100, 100);
+		pointer(doc, "pointermove", 200, 200);
+		pointer(doc, "pointerup", 200, 200);
 		assert.strictEqual(css("--latex-suite-dx"), "30px", "the header's own controls are not a handle");
 
 		// No layout in jsdom, so the grip starts from the sizes the stylesheet defaults to.
-		mouse(grip, "mousedown", 0, 0);
-		mouse(doc, "mousemove", 100, 50);
-		mouse(doc, "mouseup", 100, 50);
+		pointer(grip, "pointerdown", 0, 0);
+		pointer(doc, "pointermove", 100, 50);
+		pointer(doc, "pointerup", 100, 50);
 		assert.strictEqual(css("--latex-suite-w"), "820px", "the grip widens the popup");
 		assert.strictEqual(css("--latex-suite-h"), "370px", "and deepens the comment field");
 		assert.strictEqual(css("--latex-suite-dx"), "80px", "growing about the centre keeps the top-left corner still");
@@ -248,6 +256,10 @@ export async function run() {
 		button.click();
 		assert.strictEqual(css("--latex-suite-w"), "", "restoring hands the position and size back to Zotero");
 		assert.strictEqual(css("--latex-suite-dx"), "");
+
+		// Where it was left is told to the chrome side, once per gesture.
+		assert.ok(saved.length, "the geometry is reported after a gesture");
+		assert.deepStrictEqual(JSON.parse(saved[saved.length - 1]), { dx: 80, dy: 65, w: 820, h: 370 });
 
 		// A popup opened later — the usual case — gets one too, and only one.
 		doc.body.insertAdjacentHTML("beforeend", popupHTML);
@@ -259,6 +271,53 @@ export async function run() {
 		assert.strictEqual(doc.querySelectorAll(".latex-suite-enlarge").length, 0, "uninstall removes the buttons");
 		assert.strictEqual(doc.querySelectorAll("[data-latex-suite-big]").length, 0, "and restores enlarged popups");
 		assert.strictEqual(doc.getElementById("latex-suite-popup-enlarge"), null, "and its stylesheet");
+	}
+
+	/* --- the popup remembers where it was put --- */
+	{
+		const popupHTML = `<div class="view-popup annotation-popup">
+			<div class="preview"><header><div class="start"></div><div class="end"></div></header>
+			<div class="comment"><div class="content" contenteditable="true"></div></div></div></div>`;
+		const dom = new JSDOM(`<body><div id="reader-ui"></div></body>`);
+		const doc = dom.window.document;
+		dom.window.__latexSuitePopupGeometry = JSON.stringify({ dx: 12, dy: -34, w: 560, h: 300 });
+
+		let alwaysBig = false;
+		const stop = ls.installPopupEnlarge(dom.window, () => alwaysBig);
+		doc.body.insertAdjacentHTML("beforeend", popupHTML);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		const popup = doc.querySelector(".annotation-popup");
+		assert.strictEqual(popup.hasAttribute("data-latex-suite-big"), false, "still small while the setting is off");
+		doc.querySelector(".latex-suite-enlarge").click();
+		assert.strictEqual(popup.style.getPropertyValue("--latex-suite-dx"), "12px", "enlarging restores the stored position");
+		assert.strictEqual(popup.style.getPropertyValue("--latex-suite-w"), "560px", "and the stored size");
+
+		// With the setting on, the next popup opens enlarged and placed.
+		alwaysBig = true;
+		doc.body.insertAdjacentHTML("beforeend", popupHTML);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const second = doc.querySelectorAll(".annotation-popup")[1];
+		assert.strictEqual(second.hasAttribute("data-latex-suite-big"), true, "opens enlarged");
+		assert.strictEqual(second.style.getPropertyValue("--latex-suite-dy"), "-34px", "and where the last one was");
+		assert.strictEqual(second.querySelector(".latex-suite-enlarge").getAttribute("aria-pressed"), "true",
+			"with the button showing it");
+
+		// Put back by hand, it stays back even though the setting is on.
+		second.querySelector(".latex-suite-enlarge").click();
+		doc.body.insertAdjacentHTML("beforeend", `<div class="scan-trigger"></div>`);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.strictEqual(second.hasAttribute("data-latex-suite-big"), false, "a popup put back is not enlarged again");
+
+		// Nonsense in the pref is no worse than no pref at all.
+		const other = new JSDOM(`<body><div id="reader-ui"></div>${popupHTML}</body>`);
+		other.window.__latexSuitePopupGeometry = "{not json";
+		const stopOther = ls.installPopupEnlarge(other.window);
+		other.window.document.querySelector(".latex-suite-enlarge").click();
+		assert.strictEqual(other.window.document.querySelector(".annotation-popup").style.getPropertyValue("--latex-suite-dx"), "",
+			"an unreadable pref leaves the popup centred");
+		stopOther();
+		stop();
 	}
 
 	/* --- text annotations: a textarea in the PDF view's own iframe --- */
