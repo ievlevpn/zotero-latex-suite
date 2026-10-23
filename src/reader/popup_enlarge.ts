@@ -23,6 +23,16 @@
  * side owns the pref, as it owns every other one: this window is handed the
  * stored geometry on injection and tells it back through an event, once a
  * gesture ends rather than on every pointer move.
+ *
+ * Pinning is the one thing the DOM cannot do: whether the popup exists at all
+ * is the reader's state, and clicking the page clears it. The reader puts its
+ * instance on the window (`window._reader`, which is how Zotero's own chrome
+ * reaches it) and funnels every state change through one method, so pinning
+ * wraps that method and lets the popup key through unchanged while a `null`
+ * would have closed it. Everything else in the update passes untouched, so the
+ * click, the selection and the scroll all still happen. Both names are private
+ * to the reader; if a future Zotero renames them the pin button is left out
+ * rather than guessed at.
  */
 const ATTR = "data-latex-suite-big";
 const BUSY = "data-latex-suite-busy";
@@ -33,11 +43,14 @@ const DY = "--latex-suite-dy";
 const W = "--latex-suite-w";
 const H = "--latex-suite-h";
 const BUTTON_CLASS = "latex-suite-enlarge";
+const PIN_CLASS = "latex-suite-pin";
 const GRIP_CLASS = "latex-suite-resize";
 const STYLE_ID = "latex-suite-popup-enlarge";
 const GEOMETRY_EVENT = "latex-suite:popup-geometry";
 const HEADER_END = ".annotation-popup .preview header .end";
 const DRAG_HANDLE = `.annotation-popup[${ATTR}] .preview header`;
+// The reader state keys that hold an open popup, one per split view.
+const POPUP_KEYS = ["primaryViewAnnotationPopup", "secondaryViewAnnotationPopup"];
 // Never move the popup so far out that there is nothing left to grab.
 const KEEP_VISIBLE = 80;
 const MIN_WIDTH = 280;
@@ -63,13 +76,14 @@ const STYLE = `
 }
 .annotation-popup[${ATTR}] .preview header { cursor: move; }
 .annotation-popup[${BUSY}], .annotation-popup[${BUSY}] * { user-select: none; }
-.${BUTTON_CLASS} {
+.${BUTTON_CLASS}, .${PIN_CLASS} {
 	display: flex; align-items: center; justify-content: center;
 	width: 20px; height: 20px; padding: 0; margin-inline-start: 2px;
 	border: none; border-radius: 4px; background: none;
 	color: var(--fill-secondary); cursor: default;
 }
-.${BUTTON_CLASS}:hover { background: var(--fill-quinary); }
+.${BUTTON_CLASS}:hover, .${PIN_CLASS}:hover { background: var(--fill-quinary); }
+.${PIN_CLASS}[aria-pressed="true"] { color: var(--color-accent, currentColor); }
 .${GRIP_CLASS} { display: none; }
 .annotation-popup[${ATTR}] > .${GRIP_CLASS} {
 	display: block;
@@ -85,6 +99,10 @@ const STYLE = `
 // Two arrows pointing out / pointing in, as window managers draw them.
 const ENLARGE = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M7 1h4v4M11 1 7 5M5 11H1V7M1 11l4-4"/></svg>`;
 const RESTORE = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5H7V1M7 5l4-4M1 7h4v4M5 7l-4 4"/></svg>`;
+
+// A pin, upright when loose and driven in at an angle when set.
+const PIN = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 7.5V11M3.2 2h5.6l-.7 3 1.4 1.2v1.3H2.5V6.2L3.9 5z"/></svg>`;
+const PINNED = `<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path fill="none" d="M6 7.5V11"/><path d="M3.2 2h5.6l-.7 3 1.4 1.2v1.3H2.5V6.2L3.9 5z"/></svg>`;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
 
@@ -128,6 +146,28 @@ function place(popup: HTMLElement, geometry: Geometry | null) {
 	popup.style.setProperty(H, `${geometry.h}px`);
 }
 
+function updatePin(button: HTMLElement, pinned: boolean) {
+	const label = pinned ? "Unpin popup" : "Keep popup open";
+	button.innerHTML = pinned ? PINNED : PIN;
+	button.title = label;
+	button.setAttribute("aria-label", label);
+	button.setAttribute("aria-pressed", String(pinned));
+}
+
+function addPin(doc: Document, end: Element, pin: () => boolean, toggle: () => void) {
+	if (end.querySelector(`.${PIN_CLASS}`)) return;
+	const button = doc.createElement("button");
+	button.className = PIN_CLASS;
+	button.tabIndex = -1;
+	updatePin(button, pin());
+	button.addEventListener("mousedown", (event) => event.preventDefault());
+	button.addEventListener("click", (event) => {
+		event.stopPropagation();
+		toggle();
+	});
+	end.appendChild(button);
+}
+
 function addButton(doc: Document, end: Element, enlarge: (popup: HTMLElement, big: boolean) => void) {
 	if (end.querySelector(`.${BUTTON_CLASS}`)) return;
 	const popup = end.closest(".annotation-popup") as HTMLElement | null;
@@ -157,6 +197,35 @@ function addGrip(doc: Document, popup: Element) {
 }
 
 /**
+ * Hold the open popup against the state update that would close it. Returns a
+ * teardown, or null when this reader does not look the way pinning needs.
+ */
+function hookReader(win: any, pinned: () => boolean): (() => void) | null {
+	const reader = win._reader;
+	const original = reader?._updateState;
+	if (typeof original !== "function") return null;
+
+	const patched = function (this: any, state: any, init?: boolean) {
+		if (pinned() && !init && state && typeof state === "object") {
+			for (const key of POPUP_KEYS) {
+				// Only a popup being taken away is refused; one being replaced,
+				// by another annotation say, goes through as it is.
+				if (key in state && !state[key] && reader._state?.[key]) {
+					state = { ...state, [key]: reader._state[key] };
+				}
+			}
+		}
+		return original.call(this, state, init);
+	};
+	reader._updateState = patched;
+
+	return () => {
+		// Only our own wrapper: something else may have wrapped it since.
+		if (reader._updateState === patched) reader._updateState = original;
+	};
+}
+
+/**
  * `alwaysBig` is read on every popup rather than once, so the setting takes
  * effect without a reinstall. Returns a teardown that removes everything added
  * and puts every popup back.
@@ -164,6 +233,21 @@ function addGrip(doc: Document, popup: Element) {
 export function installPopupEnlarge(win: any, alwaysBig: () => boolean = () => false): () => void {
 	const doc: Document = win.document;
 	let geometry = readGeometry(win.__latexSuitePopupGeometry);
+
+	/* Pinning. The reader is built after this script runs, so the hook waits
+	 * until there is a popup to pin, which is proof enough that it is up. */
+	let pinned = false;
+	let unhook: (() => void) | null = null;
+	// Retried rather than remembered: a reader that was not up at the first
+	// popup would otherwise never get a pin button.
+	const canPin = () => {
+		if (!unhook) unhook = hookReader(win, () => pinned);
+		return unhook !== null;
+	};
+	const togglePin = () => {
+		pinned = !pinned;
+		doc.querySelectorAll(`.${PIN_CLASS}`).forEach((b) => updatePin(b as HTMLElement, pinned));
+	};
 
 	/** Enlarge or restore, placing the popup where the last one was left. */
 	const enlarge = (popup: HTMLElement, big: boolean) => {
@@ -193,7 +277,11 @@ export function installPopupEnlarge(win: any, alwaysBig: () => boolean = () => f
 	}
 
 	const scan = () => {
-		doc.querySelectorAll(HEADER_END).forEach((end) => addButton(doc, end, enlarge));
+		doc.querySelectorAll(HEADER_END).forEach((end) => {
+			// Pin first, so the enlarge button keeps the corner.
+			if (canPin()) addPin(doc, end, () => pinned, togglePin);
+			addButton(doc, end, enlarge);
+		});
 		doc.querySelectorAll(".annotation-popup").forEach((popup) => {
 			addGrip(doc, popup);
 			// Opened enlarged, unless this one has been put back by hand.
@@ -322,9 +410,10 @@ export function installPopupEnlarge(win: any, alwaysBig: () => boolean = () => f
 
 	return () => {
 		stop();
+		unhook?.();
 		doc.removeEventListener("pointerdown", onDown, true);
 		observer.disconnect();
-		doc.querySelectorAll(`.${BUTTON_CLASS}, .${GRIP_CLASS}`).forEach((el) => el.remove());
+		doc.querySelectorAll(`.${BUTTON_CLASS}, .${PIN_CLASS}, .${GRIP_CLASS}`).forEach((el) => el.remove());
 		doc.querySelectorAll(`[${ATTR}], [${RESTORED}]`).forEach((p) => {
 			p.removeAttribute(ATTR);
 			p.removeAttribute(RESTORED);

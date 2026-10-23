@@ -320,6 +320,60 @@ export async function run() {
 		stop();
 	}
 
+	/* --- pinning the popup open --- */
+	{
+		const popupHTML = `<div class="view-popup annotation-popup">
+			<div class="preview"><header><div class="start"></div><div class="end"></div></header>
+			<div class="comment"><div class="content" contenteditable="true"></div></div></div></div>`;
+		const dom = new JSDOM(`<body><div id="reader-ui"></div>${popupHTML}</body>`);
+		const doc = dom.window.document;
+		// Zotero's reader, as far as pinning is concerned: one instance on the
+		// window, one method every state change goes through.
+		const open = { annotation: { id: "A" } };
+		const original = function (state) { Object.assign(this._state, state); };
+		dom.window._reader = { _state: { primaryViewAnnotationPopup: open, selectedAnnotationIDs: ["A"] }, _updateState: original };
+		const reader = dom.window._reader;
+		const stop = ls.installPopupEnlarge(dom.window);
+
+		const pin = doc.querySelector(".latex-suite-pin");
+		assert.ok(pin, "a popup gets a pin button");
+		assert.strictEqual(pin.nextElementSibling.className, "latex-suite-enlarge", "the enlarge button keeps the corner");
+		assert.notStrictEqual(reader._updateState, original, "the state method is wrapped");
+
+		reader._updateState({ primaryViewAnnotationPopup: null });
+		assert.strictEqual(reader._state.primaryViewAnnotationPopup, null, "unpinned, clicking away closes the popup");
+
+		reader._state.primaryViewAnnotationPopup = open;
+		pin.click();
+		assert.strictEqual(pin.getAttribute("aria-pressed"), "true");
+		reader._updateState({ primaryViewAnnotationPopup: null, selectedAnnotationIDs: [] });
+		assert.strictEqual(reader._state.primaryViewAnnotationPopup, open, "pinned, the popup is held open");
+		assert.deepStrictEqual(reader._state.selectedAnnotationIDs, [], "and the rest of the update still happens");
+
+		const other = { annotation: { id: "B" } };
+		reader._updateState({ primaryViewAnnotationPopup: other });
+		assert.strictEqual(reader._state.primaryViewAnnotationPopup, other, "another annotation still takes the popup over");
+
+		reader._updateState({ primaryViewAnnotationPopup: null }, true);
+		assert.strictEqual(reader._state.primaryViewAnnotationPopup, null, "a reader starting up is never held back");
+
+		reader._state.primaryViewAnnotationPopup = open;
+		pin.click();
+		reader._updateState({ primaryViewAnnotationPopup: null });
+		assert.strictEqual(reader._state.primaryViewAnnotationPopup, null, "unpinning lets it close again");
+
+		stop();
+		assert.strictEqual(reader._updateState, original, "uninstall puts the reader's own method back");
+
+		// A reader that does not look like this one is left alone, button and all.
+		const plain = new JSDOM(`<body><div id="reader-ui"></div>${popupHTML}</body>`);
+		plain.window._reader = {};
+		const stopPlain = ls.installPopupEnlarge(plain.window);
+		assert.strictEqual(plain.window.document.querySelector(".latex-suite-pin"), null, "no pin button without the hook");
+		assert.ok(plain.window.document.querySelector(".latex-suite-enlarge"), "the rest still works");
+		stopPlain();
+	}
+
 	/* --- text annotations: a textarea in the PDF view's own iframe --- */
 	const pdfView = (textareas) => {
 		const dom = new JSDOM(`<body><div id="reader-ui"></div><iframe></iframe></body>`);
