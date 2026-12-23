@@ -12,7 +12,7 @@ import { Context } from "src/utils/context";
 import { expandSnippet } from "src/snippets/snippet_management";
 import { IncludedEnvironmentResult, Snippet } from "src/snippets/snippets";
 import { ResultInsert } from "src/snippets/luasnip_api/node";
-import { Settings } from "src/settings/settings";
+import { MAX_SNIPPET_RECURSION, Settings } from "src/settings/settings";
 import { autoEnlargeBrackets } from "./auto_enlarge_brackets";
 
 export type SnippetInfo = { snippets: Snippet[]; key?: string };
@@ -24,8 +24,9 @@ export type SnippetInfo = { snippets: Snippet[]; key?: string };
  */
 export function runSnippets(win: any, snippetInfo: SnippetInfo, settings: Settings, known?: Buffer): boolean {
 	let didExpand = false;
+	const maxRecursion = Math.max(0, Math.min(MAX_SNIPPET_RECURSION, Math.floor(Number(settings.snippetRecursion) || 0)));
 
-	for (let i = 0; i <= settings.snippetRecursion; i++) {
+	for (let i = 0; i <= maxRecursion; i++) {
 		const buffer = i === 0 && known ? known : currentBuffer(win);
 		if (!buffer) break;
 

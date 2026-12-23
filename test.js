@@ -20,6 +20,14 @@ const { FIELDS } = require("./bootstrap.js");
 		);
 	}
 
+	/* --- snippetRecursion is clamped to prevent accidental infinite/huge loops --- */
+	{
+		const clamped = processSettings({ ...DEFAULT_SETTINGS, snippetRecursion: 100000 });
+		assert.strictEqual(clamped.snippetRecursion, ls.MAX_SNIPPET_RECURSION);
+		assert.strictEqual(ls.MAX_SNIPPET_RECURSION, 50);
+		assert.strictEqual(processSettings({ ...DEFAULT_SETTINGS, snippetRecursion: -5 }).snippetRecursion, 0);
+	}
+
 	/* --- the shipped snippets parse --- */
 	const settings = processSettings(DEFAULT_SETTINGS);
 	assert.ok(settings.snippets.length > 200, "expected the full default snippet set");

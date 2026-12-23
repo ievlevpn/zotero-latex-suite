@@ -527,5 +527,42 @@ export function run() {
 		ls.clearTabstops();
 	}
 
+	/* --- recursion cap & unwatchAllViews --- */
+	{
+		let dispatches = 0;
+		const settings = {
+			...settingsFor(`export default [{trigger: "a", replacement: "a", options: "mA"}]`),
+			snippetRecursion: 999999,
+		};
+		const view = mathView("");
+		const origDispatch = view.dispatch;
+		view.dispatch = (tr) => { dispatches++; origDispatch(tr); };
+		ls.runSnippets(winFor(view), { snippets: automatic(settings), key: "a" }, settings);
+		assert.strictEqual(dispatches, ls.MAX_SNIPPET_RECURSION + 1, "runSnippets caps recursion at MAX_SNIPPET_RECURSION");
+
+		// Watching a view wraps dispatch and unwatchAllViews restores it cleanly.
+		const view2 = mathView("abc");
+		const orig2 = view2.dispatch;
+		const buf2 = ls.PMBuffer.forMath(view2, "math_inline");
+		let remapped = 0;
+		buf2.watch(() => { remapped++; });
+		assert.notStrictEqual(view2.dispatch, orig2, "watch wraps view.dispatch");
+		assert.strictEqual(view2.__latexSuiteWatched, true);
+		buf2.replaceRange(0, 1, "x");
+		assert.strictEqual(remapped, 1);
+
+		ls.unwatchAllViews();
+		assert.strictEqual(view2.dispatch, orig2, "unwatchAllViews restores original dispatch");
+		assert.strictEqual(view2.__latexSuiteWatched, undefined);
+		buf2.replaceRange(0, 1, "y");
+		assert.strictEqual(remapped, 1, "old remap is no longer called after unwatchAllViews");
+
+		// Can re-watch after uninstall.
+		buf2.watch(() => { remapped++; });
+		buf2.replaceRange(0, 1, "z");
+		assert.strictEqual(remapped, 2, "can re-watch after unwatchAllViews");
+		ls.unwatchAllViews();
+	}
+
 	console.log("editor-layer tests passed");
 }

@@ -131,34 +131,91 @@ export function installTextAnnotationRendering(doc: Document, katex: Katex): () 
 		}
 	}
 
-	/** A text annotation came or went, or something took our layer away. */
-	const touches = (node: Node, selector: string) => {
+	const isTextAnnotation = (el: Element) =>
+		el.nodeName === "TEXTAREA" && el.classList.contains("textAnnotation");
+	const isIgnoredContainer = (node: Node) => {
 		if (node.nodeType !== 1) return false;
-		const element = node as Element;
-		return element.matches(selector) || !!element.querySelector(selector);
+		const el = node as Element;
+		return el.classList.contains("textLayer") || el.classList.contains("canvasWrapper");
+	};
+	const isSkippableNode = (el: Element) =>
+		el.nodeName === "SPAN" ||
+		el.nodeName === "CANVAS" ||
+		el.nodeName === "BR" ||
+		el.classList.contains("textLayer") ||
+		el.classList.contains("canvasWrapper");
+
+	/** A text annotation came or went, or something took our layer away. */
+	const touchesAdded = (nodes: NodeList) => {
+		for (let i = 0; i < nodes.length; i++) {
+			const node = nodes[i];
+			if (node.nodeType !== 1) continue;
+			const el = node as Element;
+			if (isTextAnnotation(el)) return true;
+			if (isSkippableNode(el) || !el.firstElementChild) continue;
+			if (el.querySelector(TEXT_ANNOTATION)) return true;
+		}
+		return false;
+	};
+
+	const REMOVED_SELECTOR = `${TEXT_ANNOTATION}, .${LAYER_CLASS}`;
+	const touchesRemoved = (nodes: NodeList) => {
+		for (let i = 0; i < nodes.length; i++) {
+			const node = nodes[i];
+			if (node.nodeType !== 1) continue;
+			const el = node as Element;
+			if (isTextAnnotation(el) || el.classList.contains(LAYER_CLASS)) return true;
+			if (isSkippableNode(el) || !el.firstElementChild) continue;
+			if (el.querySelector(REMOVED_SELECTOR)) return true;
+		}
+		return false;
+	};
+
+	let sweepRaf = 0;
+	const cancelSweep = () => {
+		if (!sweepRaf) return;
+		if (win?.cancelAnimationFrame) win.cancelAnimationFrame(sweepRaf);
+		else win?.clearTimeout?.(sweepRaf);
+		sweepRaf = 0;
+	};
+	const scheduleSweep = () => {
+		if (sweepRaf) return;
+		const run = () => {
+			sweepRaf = 0;
+			safely(sweep);
+		};
+		if (win?.requestAnimationFrame) sweepRaf = win.requestAnimationFrame(run);
+		else if (win?.setTimeout) sweepRaf = win.setTimeout(run, 0);
+		else run();
 	};
 
 	/* The PDF view mutates constantly — text layers, highlights, the cursor —
-	 * so most records are dismissed by a cheap look. What is left is handled at
-	 * once rather than on a timer: observer callbacks run before the next paint,
-	 * so a mirror keeps up with a box being dragged or resized. */
+	 * so unrelated records are dismissed without selector queries. Attribute
+	 * updates on a text annotation sync right away so a mirror keeps up with
+	 * dragging or resizing; structural sweeps coalesce to one per frame. */
 	const observer = new win.MutationObserver((records: MutationRecord[]) => {
 		let all = false;
-		const changed = new Set<HTMLTextAreaElement>();
-		for (const record of records) {
+		let changed: Set<HTMLTextAreaElement> | null = null;
+		for (let i = 0; i < records.length; i++) {
+			const record = records[i];
 			if (record.type === "attributes") {
-				const target = record.target as Element;
-				if (target.matches?.(TEXT_ANNOTATION)) changed.add(target as HTMLTextAreaElement);
+				const target = record.target;
+				if (target.nodeType === 1 && isTextAnnotation(target as Element)) {
+					(changed ??= new Set()).add(target as HTMLTextAreaElement);
+				}
 				continue;
 			}
-			if (all || isOurs(record.target)) continue;
-			if (Array.from(record.addedNodes).some((node) => touches(node, TEXT_ANNOTATION))) all = true;
-			else if (Array.from(record.removedNodes).some((node) => touches(node, `${TEXT_ANNOTATION}, .${LAYER_CLASS}`))) all = true;
+			if (all || isIgnoredContainer(record.target) || isOurs(record.target)) continue;
+			if (record.addedNodes.length && touchesAdded(record.addedNodes)) all = true;
+			else if (record.removedNodes.length && touchesRemoved(record.removedNodes)) all = true;
 		}
-		safely(() => {
-			if (all) sweep();
-			else for (const textarea of changed) sync(textarea);
-		});
+		if (all) {
+			scheduleSweep();
+		} else if (changed && !sweepRaf) {
+			safely(() => {
+				for (const textarea of changed!) sync(textarea);
+			});
+		}
 	});
 	observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: WATCHED_ATTRIBUTES });
 
@@ -178,6 +235,7 @@ export function installTextAnnotationRendering(doc: Document, katex: Katex): () 
 	safely(sweep);
 
 	return () => {
+		cancelSweep();
 		observer.disconnect();
 		doc.removeEventListener("focusin", onFocusIn, true);
 		doc.removeEventListener("focusout", onFocusOut, true);

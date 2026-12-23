@@ -38,6 +38,33 @@ function documentOf(buffer: Buffer): Document | null {
  * expanded inside a placeholder does not cost you the rest of the outer one. */
 const stack: ActiveSnippet[] = [];
 let active: ActiveSnippet | null = null;
+let scrollRaf = 0;
+let scrollDoc: Document | null = null;
+
+function cancelScrollPaint() {
+	if (!scrollRaf) return;
+	try {
+		scrollDoc?.defaultView?.cancelAnimationFrame?.(scrollRaf);
+	} catch {
+		/* the window may already be gone */
+	}
+	scrollRaf = 0;
+}
+
+function onScroll() {
+	if (scrollRaf) return;
+	const doc = active?.doc;
+	const win = doc?.defaultView;
+	if (!win?.requestAnimationFrame) {
+		paintMarks();
+		return;
+	}
+	scrollDoc = doc ?? null;
+	scrollRaf = win.requestAnimationFrame(() => {
+		scrollRaf = 0;
+		paintMarks();
+	});
+}
 
 function enter(snippet: ActiveSnippet) {
 	stack.push(snippet);
@@ -66,7 +93,11 @@ function dropActive() {
 		try {
 			hideTabstopMarks(doc);
 			// The snippet underneath still has marks to keep in place.
-			if (!active) doc.removeEventListener("scroll", paintMarks, true);
+			if (!active) {
+				cancelScrollPaint();
+				scrollDoc = null;
+				doc.removeEventListener("scroll", onScroll, true);
+			}
 		} catch {
 			/* the window may already be gone */
 		}
@@ -169,7 +200,7 @@ export function expandSnippet(buffer: Buffer, from: number, to: number, result: 
 	const doc = documentOf(buffer);
 	enter({ owner, groups: placedGroups, index: 0, buffer, doc });
 	// Fixed-position marks would sit in the wrong place after a scroll.
-	doc?.addEventListener("scroll", paintMarks, true);
+	doc?.addEventListener("scroll", onScroll, { capture: true, passive: true });
 	paintMarks();
 	return true;
 }

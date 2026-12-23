@@ -5,7 +5,8 @@
  * counterpart in Zotero (auto-deleting `$`, which is not text here, and vim).
  */
 import { currentBuffer, isReaderWindow, recoverCommentFocus, trackCommentSelection } from "./editor/index";
-import { rememberSelectionClass, getEditorCore } from "./editor/pm";
+import { rememberSelectionClass, getEditorCore, unwatchAllViews } from "./editor/pm";
+import { unwatchAllText } from "./editor/watch_text";
 import { keyNameFromEvent } from "./snippets/parse";
 import { DEFAULT_SETTINGS, processSettings, RawSettings, Settings } from "./settings/settings";
 import { runSnippets } from "./features/run_snippets";
@@ -316,6 +317,8 @@ function install() {
 		stopListening();
 		stopListeningToViews?.();
 		clearTabstops();
+		unwatchAllViews();
+		unwatchAllText();
 		stopRendering?.();
 		stopRendering = null;
 		settings = null;

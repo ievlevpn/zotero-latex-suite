@@ -70,6 +70,94 @@ export async function run() {
 		}
 	}
 
+	/* --- read-only offsetOfPoint matches Range.cloneContents without cloning --- */
+	{
+		const refOffset = (root, container, offset) => {
+			const measure = root.ownerDocument.createRange();
+			measure.selectNodeContents(root);
+			measure.setEnd(container, offset);
+			return ls.segmentsOf(measure.cloneContents()).text.length;
+		};
+
+		const cases = [
+			"abc $x$ def",
+			"<div>foo</div><div>bar</div>",
+			"<div><div>a</div></div><div><br></div><p>b<b>c<i>d</i></b>e</p>",
+			"a<br><div>b</div>",
+			"a\n<div>b</div>",
+			"say $a<b>x</b>b$ and $$y+z$$ ok",
+			"foo<!-- comment -->bar<div>baz</div>",
+		];
+
+		for (const html of cases) {
+			const { el, window: w } = field(html);
+			ls.renderMath(el, katex);
+			// Also insert an empty text node before a block to test empty-text edge case.
+			if (el.firstChild) el.insertBefore(w.document.createTextNode(""), el.firstChild);
+
+			// Collect every node inside el (including el itself).
+			const nodes = [el];
+			const collect = (parent) => {
+				for (const child of Array.from(parent.childNodes)) {
+					nodes.push(child);
+					if (child.nodeType === 1) collect(child);
+				}
+			};
+			collect(el);
+
+			// Compute reference offsets first while cloneContents works.
+			const expected = [];
+			for (const node of nodes) {
+				const max = node.nodeType === 3 ? node.data.length : node.childNodes.length;
+				for (let off = 0; off <= max; off++) {
+					expected.push({ node, off, value: refOffset(el, node, off) });
+				}
+			}
+
+			// Now verify offsetOfPoint matches every point WITHOUT ever calling cloneContents.
+			const origClone = w.Range.prototype.cloneContents;
+			let cloneCalls = 0;
+			w.Range.prototype.cloneContents = function () {
+				cloneCalls++;
+				return origClone.apply(this, arguments);
+			};
+			try {
+				for (const { node, off, value } of expected) {
+					assert.strictEqual(
+						ls.offsetOfPoint(el, node, off),
+						value,
+						`offsetOfPoint mismatch on ${JSON.stringify(html)} at ${node.nodeName}[${off}]`,
+					);
+				}
+				assert.strictEqual(cloneCalls, 0, "offsetOfPoint must not call Range.cloneContents()");
+			} finally {
+				w.Range.prototype.cloneContents = origClone;
+			}
+		}
+	}
+
+	/* --- watchText / unwatchAllText cleanly removes listeners on uninstall --- */
+	{
+		const { el, window: w } = field("hello");
+		let remaps = 0;
+		ls.watchText(el, () => el.textContent, () => { remaps++; });
+		el.textContent = "hello!";
+		el.dispatchEvent(new w.Event("input"));
+		assert.strictEqual(remaps, 1, "input triggers remap while watched");
+
+		ls.unwatchAllText();
+		el.textContent = "hello!!";
+		el.dispatchEvent(new w.Event("input"));
+		assert.strictEqual(remaps, 1, "unwatchAllText removes input listener");
+
+		// Re-watching after uninstall works again.
+		ls.watchText(el, () => el.textContent, () => { remaps++; });
+		el.textContent = "hello!!!";
+		el.dispatchEvent(new w.Event("input"));
+		assert.strictEqual(remaps, 2, "can re-watch after unwatchAllText");
+		ls.unwatchAllText();
+	}
+
 	/* --- a snippet at the start of such a line keeps the line --- */
 	{
 		const dom = new JSDOM(
@@ -487,14 +575,32 @@ export async function run() {
 		await tick();
 		assert.strictEqual(mirrors()[0].innerHTML, "a <b>bold</b> word", "emphasis alone is enough to render");
 
+		const frame = () => (inner.defaultView.requestAnimationFrame
+			? tick().then(() => new Promise((resolve) => inner.defaultView.requestAnimationFrame(() => resolve())))
+			: tick().then(tick));
+
 		a.remove();
-		await tick();
+		await frame();
 		assert.strictEqual(mirrors().length, 0, "a deleted annotation takes its mirror with it");
 
 		inner.querySelector(".customAnnotationLayer").insertAdjacentHTML("beforeend",
 			`<textarea class="textAnnotation" data-id="C">new $w$</textarea>`);
-		await tick();
+		await frame();
 		assert.strictEqual(mirrors()[0]?.textContent, "new «w»", "a new annotation is picked up");
+
+		// Unrelated PDF.js textLayer mutations do not break or trigger redundant renders.
+		const textLayer = inner.createElement("div");
+		textLayer.className = "textLayer";
+		inner.querySelector(".page").append(textLayer);
+		const callsBeforeTextLayer = katexCalls.length;
+		for (let i = 0; i < 50; i++) {
+			const span = inner.createElement("span");
+			span.textContent = "word";
+			span.setAttribute("style", `left: ${i}px`);
+			textLayer.append(span);
+		}
+		await frame();
+		assert.strictEqual(katexCalls.length, callsBeforeTextLayer, "textLayer mutations do not re-render math");
 
 		stop();
 		assert.strictEqual(inner.querySelectorAll(".latex-suite-text-layer").length, 0, "uninstall removes the mirrors");
@@ -516,6 +622,11 @@ export async function run() {
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		assert.strictEqual(seen.length, 2, "a view opened later is attached when it loads");
 		assert.ok(seen.includes(second.contentDocument));
+
+		// Unloading a closed iframe prunes it immediately without waiting for another load.
+		second.contentWindow.dispatchEvent(new second.contentWindow.Event("unload"));
+		assert.strictEqual(seen.length, 1, "unloaded view is detached immediately");
+		assert.ok(!seen.includes(second.contentDocument));
 
 		stop();
 		assert.strictEqual(seen.length, 0, "uninstall detaches every view");

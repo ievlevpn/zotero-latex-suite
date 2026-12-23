@@ -47,11 +47,42 @@ export function installAnnotationRendering(win: any): (() => void) | null {
 
 	/* A document with a few hundred annotations has a few hundred comment fields,
 	 * and the observer fires for anything the reader does. Only the fields a
-	 * mutation actually touched are looked at, unless something asks for a sweep. */
+	 * mutation actually touched are looked at, unless something asks for a sweep.
+	 * Bulk sweeps are time-sliced across animation frames so opening a PDF with
+	 * hundreds of equations never stalls the UI. */
+	const CHUNK_BUDGET_MS = 10;
+	const now = () => win.performance?.now?.() ?? Date.now();
 	const dirty = new Set<HTMLElement>();
 	let sweep = false;
 	let timer = 0;
 	let deadline = Infinity;
+	let queue: HTMLElement[] = [];
+	let queueIndex = 0;
+	let rafId = 0;
+
+	const cancelChunk = () => {
+		if (!rafId) return;
+		if (win.cancelAnimationFrame) win.cancelAnimationFrame(rafId);
+		else win.clearTimeout(rafId);
+		rafId = 0;
+	};
+
+	const drainQueue = () => {
+		rafId = 0;
+		const start = now();
+		while (queueIndex < queue.length) {
+			const field = queue[queueIndex++];
+			if (field.isConnected) renderField(field);
+			if (queueIndex < queue.length && now() - start >= CHUNK_BUDGET_MS) {
+				rafId = win.requestAnimationFrame
+					? win.requestAnimationFrame(drainQueue)
+					: win.setTimeout(drainQueue, 0);
+				return;
+			}
+		}
+		queue = [];
+		queueIndex = 0;
+	};
 
 	const schedule = (delay: number, all = false) => {
 		if (all) sweep = true;
@@ -67,12 +98,20 @@ export function installAnnotationRendering(win: any): (() => void) | null {
 		timer = win.setTimeout(() => {
 			timer = 0;
 			deadline = Infinity;
-			const targets = sweep ? fields() : Array.from(dirty);
-			sweep = false;
-			dirty.clear();
-			for (const field of targets) {
-				if (field.isConnected) renderField(field);
+			if (sweep) {
+				queue = fields();
+				queueIndex = 0;
+				sweep = false;
+				dirty.clear();
+			} else if (dirty.size > 0) {
+				const urgent = Array.from(dirty);
+				dirty.clear();
+				const remaining = queueIndex < queue.length ? queue.slice(queueIndex) : [];
+				queue = remaining.length ? [...urgent, ...remaining] : urgent;
+				queueIndex = 0;
 			}
+			cancelChunk();
+			if (queue.length) drainQueue();
 		}, delay);
 	};
 
@@ -151,7 +190,14 @@ export function installAnnotationRendering(win: any): (() => void) | null {
 		}
 	};
 
-	const onCompositionEnd = () => schedule(0, true);
+	let lastFocusedField: HTMLElement | null = null;
+
+	const onCompositionEnd = (event: Event) => {
+		const field = fieldOf(event.target) ?? lastFocusedField;
+		if (!field) return;
+		dirty.add(field);
+		schedule(0);
+	};
 
 	/* Click a rendered equation to edit it. Without this an equation becomes
 	 * read-only as soon as it renders: it is an atom, so the caret cannot enter
@@ -179,7 +225,26 @@ export function installAnnotationRendering(win: any): (() => void) | null {
 		schedule(SETTLE_MS);
 	};
 
-	const onFocusChange = () => schedule(0, true);
+	const onFocusChange = (event: Event) => {
+		const focusEvent = event as FocusEvent;
+		const targetField = fieldOf(focusEvent.target);
+		const relatedField = fieldOf(focusEvent.relatedTarget);
+		let touched = false;
+		if (targetField) {
+			dirty.add(targetField);
+			touched = true;
+		}
+		if (relatedField) {
+			dirty.add(relatedField);
+			touched = true;
+		}
+		if (lastFocusedField && lastFocusedField !== targetField) {
+			dirty.add(lastFocusedField);
+			touched = true;
+		}
+		lastFocusedField = focusEvent.type === "focusin" ? targetField : relatedField;
+		if (touched) schedule(0);
+	};
 	// The caret leaving an equation is what lets it render again.
 	const onSelectionChange = () => {
 		const field = fieldOf(doc.activeElement);
@@ -225,8 +290,12 @@ export function installAnnotationRendering(win: any): (() => void) | null {
 		stopTextAnnotations();
 		observer.disconnect();
 		win.clearTimeout(timer);
+		cancelChunk();
 		timer = 0;
 		deadline = Infinity;
+		queue = [];
+		queueIndex = 0;
+		lastFocusedField = null;
 		dirty.clear();
 		doc.removeEventListener("beforeinput", onBeforeInput, true);
 		doc.removeEventListener("input", onInputCapture, true);

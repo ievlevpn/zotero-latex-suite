@@ -74,6 +74,8 @@ export type Settings = Omit<
 	autoEnlargeBracketsTriggers: string[];
 };
 
+export const MAX_SNIPPET_RECURSION = 50;
+
 export const DEFAULT_SNIPPETS = DEFAULT_SNIPPETS_SOURCE;
 export const DEFAULT_SNIPPET_VARIABLES = DEFAULT_SNIPPET_VARIABLES_SOURCE;
 
@@ -152,6 +154,7 @@ export function processSettings(raw: RawSettings): Settings {
 
 	return {
 		...raw,
+		snippetRecursion: Math.max(0, Math.min(MAX_SNIPPET_RECURSION, Math.floor(Number(raw.snippetRecursion) || 0))),
 		snippets,
 		autofractionExcludedEnvs: parseExcludedEnvs(raw.autofractionExcludedEnvs),
 		matrixShortcutsEnvNames: strToArray(raw.matrixShortcutsEnvNames),

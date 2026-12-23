@@ -92,12 +92,75 @@ export function domPointAt(root: Element, segments: Segment[], target: number): 
 	return { node: root, offset: root.childNodes.length };
 }
 
-/** A DOM point -> a text offset, by measuring everything before it. */
+/** A DOM point -> a text offset, via a read-only walk matching `segmentsOf` semantics. */
 export function offsetOfPoint(root: Element, container: Node, offset: number): number {
-	const measure = root.ownerDocument.createRange();
-	measure.selectNodeContents(root);
-	measure.setEnd(container, offset);
-	return segmentsOf(measure.cloneContents()).text.length;
+	let ancestors: Set<Node> | null = null;
+	if (container !== root) {
+		ancestors = new Set<Node>();
+		let cur: Node | null = container;
+		while (cur && cur !== root) {
+			ancestors.add(cur);
+			cur = cur.parentNode;
+		}
+		if (cur !== root) return 0;
+	}
+
+	let length = 0;
+	let endsWithNewline = false;
+
+	const walk = (parent: Node, limit: number): boolean => {
+		const children = parent.childNodes;
+		const end = Math.max(0, Math.min(limit, children.length));
+		for (let i = 0; i < end; i++) {
+			const child = children[i];
+			if (child.nodeType === 3) {
+				const value = (child as Text).data;
+				if (child === container) {
+					length += Math.max(0, Math.min(offset, value.length));
+					return true;
+				}
+				if (value.length > 0) {
+					length += value.length;
+					endsWithNewline = value.charCodeAt(value.length - 1) === 10;
+				}
+				continue;
+			}
+			if (child.nodeType !== 1) {
+				if (child === container) return true;
+				continue;
+			}
+
+			const element = child as Element;
+			if (element.nodeName === "BR") {
+				length += 1;
+				endsWithNewline = true;
+				if (ancestors !== null && ancestors.has(element)) return true;
+			} else if (element.hasAttribute(SOURCE_ATTR)) {
+				const source = element.getAttribute(SOURCE_ATTR) ?? "";
+				if (source.length > 0) {
+					length += source.length;
+					endsWithNewline = source.charCodeAt(source.length - 1) === 10;
+				}
+				if (ancestors !== null && ancestors.has(element)) return true;
+			} else {
+				if (BLOCKS.has(element.nodeName) && length > 0 && !endsWithNewline) {
+					length += 1;
+					endsWithNewline = true;
+				}
+				if (element === container) {
+					walk(element, offset);
+					return true;
+				}
+				if (walk(element, element.childNodes.length)) return true;
+			}
+		}
+		return false;
+	};
+
+	if (container === root) walk(root, offset);
+	else walk(root, root.childNodes.length);
+
+	return length;
 }
 
 /** The selection within `root`, in text offsets, or null if it is elsewhere. */

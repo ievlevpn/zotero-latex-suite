@@ -47,7 +47,7 @@ const FIELDS = [
 		label: "Previous tabstop" },
 	{ group: "Snippets", key: "removeSnippetWhitespace", type: "bool", default: true,
 		label: "Remove trailing whitespace in inline math" },
-	{ group: "Snippets", key: "snippetRecursion", type: "number", default: 0,
+	{ group: "Snippets", key: "snippetRecursion", type: "number", default: 0, max: 50,
 		label: "Recursive expansions", hint: "How many times an expansion may itself trigger another snippet." },
 
 	{ group: "Auto-fraction", key: "autofractionEnabled", type: "bool", default: true,
@@ -140,6 +140,11 @@ const SOURCES = [
 
 const fileSources = new Map(); // settings key -> { path, text, stamp, error }
 let pollTimer = null;
+let refreshInFlight = null;
+let refreshPending = false;
+
+const MAX_SNIPPET_FILE_BYTES = 2 * 1024 * 1024;
+const ALLOWED_SNIPPET_EXT = /\.(js|mjs|cjs|json|txt|md)$/i;
 
 function readOverrides() {
 	if (overridesCache) return overridesCache;
@@ -174,41 +179,60 @@ function fileSourceFor(source) {
 }
 
 /** A snippets path is a file, or a folder of them, as upstream's own docs suggest. */
-function filesAt(path) {
-	const target = Zotero.File.pathToFile(path);
-	if (!target.exists()) throw new Error("no such file or folder");
-	if (!target.isDirectory()) return [target];
+async function filesAt(path) {
+	let stat;
+	try {
+		stat = await IOUtils.stat(path);
+	} catch (e) {
+		if (e && e.name === "NotFoundError") throw new Error("no such file or folder");
+		throw e;
+	}
+	if (stat.type !== "directory") {
+		if (stat.type !== "regular") throw new Error("not a regular file");
+		if (stat.size > MAX_SNIPPET_FILE_BYTES) throw new Error("file exceeds 2 MB limit");
+		return [{ path, leafName: PathUtils.filename(path), lastModifiedTime: stat.lastModified, size: stat.size }];
+	}
 
+	const childPaths = await IOUtils.getChildren(path);
 	const children = [];
-	const entries = target.directoryEntries;
-	while (entries.hasMoreElements()) {
-		const entry = entries.getNext().QueryInterface(Components.interfaces.nsIFile);
-		if (entry.isFile() && !entry.leafName.startsWith(".")) children.push(entry);
+	for (const childPath of childPaths) {
+		const leafName = PathUtils.filename(childPath);
+		if (!leafName || leafName.startsWith(".")) continue;
+		if (leafName.includes(".") && !ALLOWED_SNIPPET_EXT.test(leafName)) continue;
+		try {
+			const childStat = await IOUtils.stat(childPath);
+			if (childStat.type !== "regular" || childStat.size > MAX_SNIPPET_FILE_BYTES) continue;
+			children.push({
+				path: childPath,
+				leafName,
+				lastModifiedTime: childStat.lastModified,
+				size: childStat.size,
+			});
+		} catch {
+			/* skip unreadable or vanished entries */
+		}
 	}
 	// By name, so priority ties break the same way on every machine.
 	children.sort((a, b) => (a.leafName < b.leafName ? -1 : a.leafName > b.leafName ? 1 : 0));
 	return children;
 }
 
-/** Names and mtimes together, so adding or removing a file counts as a change. */
-const stampOf = (files) => files.map((f) => f.leafName + ":" + f.lastModifiedTime).join("|");
+/** Names, mtimes, and sizes together, so adding, removing, or editing a file counts as a change. */
+const stampOf = (files) => files.map((f) => f.leafName + ":" + f.lastModifiedTime + ":" + f.size).join("|");
 
 /** Read a path into what the engine wants: one source, or one per file. */
-async function readSourceAt(path) {
-	const files = filesAt(path);
+async function readSourceAt(path, preloadedFiles = null) {
+	const files = preloadedFiles || (await filesAt(path));
 	if (!files.length) throw new Error("folder contains no files");
-	const sources = await Promise.all(files.map((f) => Zotero.File.getContentsAsync(f.path, "utf-8")));
+	const sources = await Promise.all(files.map((f) => IOUtils.readUTF8(f.path)));
 	return { sources, files, stamp: stampOf(files) };
 }
 
-/**
- * Re-read whichever sources come from disk. Returns true if anything changed,
- * so callers know whether the open editors need telling.
- */
-async function refreshFileSources() {
+async function doRefreshFileSources() {
 	let changed = false;
 
 	for (const source of SOURCES) {
+		if (!rootURI) return false;
 		const path = fileSourceFor(source);
 		if (!path) {
 			if (fileSources.delete(source.key)) changed = true;
@@ -216,12 +240,13 @@ async function refreshFileSources() {
 		}
 
 		const previous = fileSources.get(source.key);
+		let files;
 		let stamp;
 		try {
-			// nsIFile rather than IOUtils: confirmed present in this scope, and a
-			// stat is cheap enough not to be worth an async round trip.
-			stamp = stampOf(filesAt(path));
+			files = await filesAt(path);
+			stamp = stampOf(files);
 		} catch (e) {
+			if (!rootURI) return false;
 			// Missing or unreadable: keep the last good copy rather than dropping
 			// the user's snippets because a vault happens to be offline.
 			if (previous && previous.error) continue;
@@ -230,14 +255,17 @@ async function refreshFileSources() {
 			changed = true;
 			continue;
 		}
+		if (!rootURI) return false;
 
 		if (previous && previous.path === path && previous.stamp === stamp && !previous.error) continue;
 
 		try {
-			const { sources } = await readSourceAt(path);
+			const { sources } = await readSourceAt(path, files);
+			if (!rootURI) return false;
 			fileSources.set(source.key, { path, text: sources.length === 1 ? sources[0] : sources, stamp, error: null });
 			changed = true;
 		} catch (e) {
+			if (!rootURI) return false;
 			fileSources.set(source.key, { path, text: previous?.text ?? null, stamp: null, error: String(e) });
 			Zotero.debug("LaTeX Suite: cannot read " + path + " - " + e);
 			changed = true;
@@ -246,6 +274,34 @@ async function refreshFileSources() {
 
 	if (changed) payloadJSON = null;
 	return changed;
+}
+
+/**
+ * Re-read whichever sources come from disk. Returns true if anything changed,
+ * so callers know whether the open editors need telling.
+ * Guarded against concurrent/overlapping polls so slow network/cloud mounts
+ * never pile up I/O requests.
+ */
+async function refreshFileSources({ coalesce = false } = {}) {
+	if (refreshInFlight) {
+		if (coalesce) return false;
+		refreshPending = true;
+		return refreshInFlight;
+	}
+	const run = (async () => {
+		let anyChanged = false;
+		do {
+			refreshPending = false;
+			if (await doRefreshFileSources()) anyChanged = true;
+		} while (refreshPending && rootURI);
+		return anyChanged;
+	})();
+	refreshInFlight = run;
+	try {
+		return await run;
+	} finally {
+		if (refreshInFlight === run) refreshInFlight = null;
+	}
 }
 
 /** Poll for edits to those files, but only while at least one is in use. */
@@ -258,11 +314,12 @@ function syncFilePolling() {
 		pollTimer = null;
 		return;
 	}
-	// A stat every few seconds is nothing, and it means editing snippets in your
-	// own editor shows up in Zotero without a round trip through settings.
+	// Async stat every few seconds, guarded against overlap, so editing snippets
+	// externally shows up in Zotero without blocking the main thread.
 	pollTimer = setInterval(async () => {
+		if (refreshInFlight || !rootURI) return;
 		try {
-			if (await refreshFileSources()) pushSettings();
+			if (await refreshFileSources({ coalesce: true }) && rootURI) pushSettings();
 		} catch (e) {
 			Zotero.debug("LaTeX Suite: " + e);
 		}
@@ -465,25 +522,58 @@ function installItemPaneRendering(window) {
 		return loaded;
 	};
 
+	const CHUNK_BUDGET_MS = 10;
 	let scheduled = 0;
+	let pendingRows = [];
+	let pendingIndex = 0;
+	let rescanNeeded = true;
 
 	const tick = () => {
 		scheduled = 0;
-		const rows = doc.querySelectorAll(ROW_SELECTOR);
-		if (!rows.length) return;
-		if (mathEnabled()) {
-			if (!load()) return;
-			// syncRender, not renderMath: it does nothing when the DOM already
-			// matches, which is what keeps this off the observer's treadmill.
-			for (const el of rows) window.LatexSuiteRender.syncRender(el, window.katex);
-		} else if (loaded) {
-			for (const el of rows) {
+		if (rescanNeeded) {
+			rescanNeeded = false;
+			pendingRows = Array.from(doc.querySelectorAll(ROW_SELECTOR));
+			pendingIndex = 0;
+		}
+		if (pendingIndex >= pendingRows.length) {
+			pendingRows = [];
+			pendingIndex = 0;
+			return;
+		}
+
+		const enabled = mathEnabled();
+		if (enabled && !load()) {
+			pendingRows = [];
+			pendingIndex = 0;
+			return;
+		}
+
+		const now = () => (window.performance ? window.performance.now() : Date.now());
+		const start = now();
+		while (pendingIndex < pendingRows.length) {
+			const el = pendingRows[pendingIndex++];
+			if (!el.isConnected) continue;
+			if (enabled) {
+				// syncRender, not renderMath: it does nothing when the DOM already
+				// matches, which is what keeps this off the observer's treadmill.
+				window.LatexSuiteRender.syncRender(el, window.katex);
+			} else if (loaded) {
 				window.LatexSuiteRender.unrenderMath(el);
 				window.LatexSuiteRender.clearRenderState(el);
 			}
+			if (pendingIndex < pendingRows.length && now() - start >= CHUNK_BUDGET_MS) {
+				// Discard mutations caused by our own rendering in this chunk.
+				observer.takeRecords();
+				scheduled = window.requestAnimationFrame(tick);
+				return;
+			}
 		}
+		observer.takeRecords();
+		pendingRows = [];
+		pendingIndex = 0;
 	};
 	const schedule = () => {
+		rescanNeeded = true;
 		if (!scheduled) scheduled = window.requestAnimationFrame(tick);
 	};
 
@@ -496,6 +586,9 @@ function installItemPaneRendering(window) {
 		destroy() {
 			observer.disconnect();
 			if (scheduled) window.cancelAnimationFrame(scheduled);
+			scheduled = 0;
+			pendingRows = [];
+			pendingIndex = 0;
 			if (!loaded) return;
 			for (const el of doc.querySelectorAll(ROW_SELECTOR)) {
 				window.LatexSuiteRender.unrenderMath(el);
@@ -648,6 +741,9 @@ function shutdown() {
 		if (pollTimer) clearInterval(pollTimer);
 	});
 	pollTimer = null;
+	refreshInFlight = null;
+	refreshPending = false;
+	rootURI = null;
 	fileSources.clear();
 
 	safely("unregistering the pref observer", () => {

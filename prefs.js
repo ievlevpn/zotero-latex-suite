@@ -65,12 +65,17 @@
 			else overrides[key] = value;
 			if (immediate) write();
 			else writeSoon();
-			onChanged();
+			onChanged(key);
 		};
 
 		let onChanged = () => {};
+		let fileStatusTimer = null;
+		let fileStatusGen = 0;
 
-		window.addEventListener("unload", write, { once: true });
+		window.addEventListener("unload", () => {
+			if (fileStatusTimer) { clearTimeout(fileStatusTimer); fileStatusTimer = null; }
+			write();
+		}, { once: true });
 
 		/* --- the two code areas --- */
 
@@ -149,7 +154,9 @@
 		const sourceKeyFor = (key) => (key.startsWith("snippetVariables") ? "snippetVariables" : "snippets");
 
 		async function refreshFileStatuses() {
+			const gen = ++fileStatusGen;
 			for (const { field, input, status } of fileStatuses) {
+				if (gen !== fileStatusGen) return;
 				const path = input.value.trim();
 				if (!path) {
 					status.textContent = "";
@@ -160,6 +167,7 @@
 				const loaded = Zotero.LatexSuite.fileStatus(key);
 				try {
 					const { sources, files } = await Zotero.LatexSuite.readSourceAt(path);
+					if (gen !== fileStatusGen) return;
 					const check = checkModule(key === "snippets" ? "snippets" : "variables");
 					// Report the whole folder, not just whichever file failed first.
 					const counts = sources.map((source, i) => {
@@ -174,11 +182,30 @@
 						: counts[0];
 					status.classList.remove("ls-error");
 				} catch (e) {
+					if (gen !== fileStatusGen) return;
 					status.textContent = String((loaded && loaded.error) || e.message || e);
 					status.classList.add("ls-error");
 				}
 			}
 		}
+
+		const FILE_SOURCE_KEYS = new Set([
+			"loadSnippetsFromFile",
+			"snippetsFileLocation",
+			"loadSnippetVariablesFromFile",
+			"snippetVariablesFileLocation",
+		]);
+		const scheduleFileStatuses = (immediate = false) => {
+			if (fileStatusTimer) { clearTimeout(fileStatusTimer); fileStatusTimer = null; }
+			if (immediate) {
+				refreshFileStatuses();
+				return;
+			}
+			fileStatusTimer = setTimeout(() => {
+				fileStatusTimer = null;
+				refreshFileStatuses();
+			}, 300);
+		};
 
 		let currentGroup = null;
 		let body = null;
@@ -212,9 +239,13 @@
 				input = h("input");
 				input.type = "number";
 				input.min = "0";
+				if (field.max !== undefined) input.max = String(field.max);
 				input.value = String(stored);
-				input.addEventListener("input", () =>
-					setValue(field.key, Math.max(0, parseInt(input.value, 10) || 0), field.default));
+				input.addEventListener("input", () => {
+					let value = Math.max(0, parseInt(input.value, 10) || 0);
+					if (field.max !== undefined) value = Math.min(field.max, value);
+					setValue(field.key, value, field.default);
+				});
 			} else if (field.type === "select") {
 				input = h("select");
 				for (const option of field.options) {
@@ -280,9 +311,15 @@
 			body.append(row);
 		}
 
-		onChanged = () => {
-			syncCodeAreas();
-			refreshFileStatuses();
+		onChanged = (key) => {
+			if (!key || key === "loadSnippetsFromFile" || key === "loadSnippetVariablesFromFile") {
+				syncCodeAreas();
+			}
+			if (!key) {
+				scheduleFileStatuses(true);
+			} else if (FILE_SOURCE_KEYS.has(key)) {
+				scheduleFileStatuses(false);
+			}
 		};
 		onChanged();
 	}

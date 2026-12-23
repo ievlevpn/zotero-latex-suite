@@ -14,12 +14,17 @@ type Attach = (doc: Document) => () => void;
 /** Calls `attach` on every view document, current and future; returns the teardown. */
 export function trackViewDocuments(win: any, attach: Attach): () => void {
 	const doc: Document = win.document;
-	const attached = new Map<HTMLIFrameElement, { doc: Document; stop: () => void }>();
+	const attached = new Map<HTMLIFrameElement, { doc: Document; stop: () => void; unlisten?: () => void }>();
 
 	const detach = (frame: HTMLIFrameElement) => {
 		const entry = attached.get(frame);
 		if (!entry) return;
 		attached.delete(frame);
+		try {
+			entry.unlisten?.();
+		} catch {
+			/* inner window may already be gone */
+		}
 		try {
 			entry.stop();
 		} catch (e) {
@@ -40,7 +45,18 @@ export function trackViewDocuments(win: any, attach: Attach): () => void {
 		// Not loaded yet: its `load` event brings it back here.
 		if (!inner?.body || inner.readyState === "loading") return;
 		try {
-			attached.set(frame, { doc: inner, stop: attach(inner) });
+			const stop = attach(inner);
+			const innerWin = inner.defaultView;
+			let unlisten: (() => void) | undefined;
+			if (innerWin) {
+				const onUnload = () => {
+					const entry = attached.get(frame);
+					if (entry && entry.doc === inner) detach(frame);
+				};
+				innerWin.addEventListener("unload", onUnload, { once: true });
+				unlisten = () => innerWin.removeEventListener("unload", onUnload);
+			}
+			attached.set(frame, { doc: inner, stop, unlisten });
 		} catch (e) {
 			console.error("latex-suite:", e);
 		}

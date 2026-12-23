@@ -319,14 +319,37 @@ export class PMBuffer implements Buffer {
 	 */
 	watch(remap: (map: (range: Range) => Range) => void) {
 		const view = this.view;
-		if (view.__latexSuiteWatched) return;
+		if (view.__latexSuiteWatched) {
+			for (let i = watchedViews.length - 1; i >= 0; i--) {
+				const live = watchedViews[i].ref.deref();
+				if (!live) {
+					watchedViews.splice(i, 1);
+				} else if (live === view) {
+					watchedViews[i].remap = remap;
+					break;
+				}
+			}
+			return;
+		}
+		for (let i = watchedViews.length - 1; i >= 0; i--) {
+			if (!watchedViews[i].ref.deref()) watchedViews.splice(i, 1);
+		}
 		view.__latexSuiteWatched = true;
-		const original = view.dispatch.bind(view);
-		view.dispatch = (tr: any) => {
-			// -1 / 1 so text typed inside a placeholder extends it
-			if (tr.docChanged) remap((r) => ({ from: tr.mapping.map(r.from, -1), to: tr.mapping.map(r.to, 1) }));
-			return original(tr);
+		const original = view.dispatch;
+		const entry: WatchedViewEntry = {
+			ref: new WeakRef(view),
+			original,
+			wrapped: null,
+			remap,
 		};
+		const wrapped = function (this: any, tr: any) {
+			// -1 / 1 so text typed inside a placeholder extends it
+			if (tr.docChanged) entry.remap((r) => ({ from: tr.mapping.map(r.from, -1), to: tr.mapping.map(r.to, 1) }));
+			return original.call(this ?? view, tr);
+		};
+		entry.wrapped = wrapped;
+		view.dispatch = wrapped;
+		watchedViews.push(entry);
 	}
 
 	setSelectionPM(pmFrom: number, pmTo: number = pmFrom) {
@@ -336,6 +359,25 @@ export class PMBuffer implements Buffer {
 		tr.setSelection(sel);
 		this.view.dispatch(tr);
 	}
+}
+
+type WatchedViewEntry = {
+	ref: WeakRef<PMView>;
+	original: any;
+	wrapped: any;
+	remap: (map: (range: Range) => Range) => void;
+};
+const watchedViews: WatchedViewEntry[] = [];
+
+/** Restore wrapped `view.dispatch` handlers and flags on plugin uninstall. */
+export function unwatchAllViews() {
+	for (const entry of watchedViews) {
+		const view = entry.ref.deref();
+		if (!view) continue;
+		if (view.dispatch === entry.wrapped) view.dispatch = entry.original;
+		delete view.__latexSuiteWatched;
+	}
+	watchedViews.length = 0;
 }
 
 /**
